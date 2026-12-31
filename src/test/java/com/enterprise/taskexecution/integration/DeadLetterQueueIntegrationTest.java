@@ -19,6 +19,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -428,13 +429,64 @@ class DeadLetterQueueIntegrationTest {
     void testRetryOnStoppedEngineKeepsDlqEntry() throws Exception {
         Task task = TaskImpl.builder().type("unknown-task").build();
         assertThrows(ExecutionException.class, () -> engine.submit(task).get(5, TimeUnit.SECONDS));
+        DeadLetterEntry before = engine.getDeadLetterEntry(task.getId()).get().orElseThrow();
         engine.stop().get(20, TimeUnit.SECONDS);
         engine = TaskExecutionEngineFactory.create(config); // not started
         
         assertThrows(ExecutionException.class, () -> engine.retryFromDeadLetterQueue(task.getId()).get());
         
-        assertTrue(engine.getDeadLetterEntry(task.getId()).get().isPresent());
+        DeadLetterEntry after = engine.getDeadLetterEntry(task.getId()).get().orElseThrow();
+        assertEquals("HandlerNotFoundException", after.getErrorType());
+        assertEquals(before.getAddedToDlqTime(), after.getAddedToDlqTime());
         engine.start(); // so tearDown can stop it
+    }
+    
+    @Test
+    void testTaskWaitingForThreadAtStopRunsAfterRestart() throws Exception {
+        CountDownLatch release = new CountDownLatch(1);
+        TaskHandler blocking = new TaskHandler() {
+            @Override
+            public CompletableFuture<TaskResult> handle(Task task) {
+                try {
+                    release.await(15, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return CompletableFuture.completedFuture(TaskResult.success(Map.of(), 1));
+            }
+            
+            @Override
+            public String getSupportedTaskType() {
+                return "blocking-task";
+            }
+        };
+        CountingHandler counting = new CountingHandler(1);
+        engine.registerHandler(blocking);
+        engine.registerHandler(counting);
+        
+        // Each running task holds two of the four pool threads
+        engine.submit(TaskImpl.builder().type("blocking-task").priority(1).build());
+        engine.submit(TaskImpl.builder().type("blocking-task").priority(1).build());
+        Task waiting = TaskImpl.builder().type("counting-task").maxRetries(0).build();
+        engine.submit(waiting);
+        for (int i = 0; i < 100 && engine.getTasksByStatus(TaskStatus.RUNNING).get().size() < 3; i++) {
+            Thread.sleep(20);
+        }
+        
+        CompletableFuture<Void> stopped = engine.stop();
+        Thread.sleep(1000); // let stop() close the pool before the threads free up
+        release.countDown();
+        stopped.get(20, TimeUnit.SECONDS);
+        assertEquals(0, counting.attempts.get());
+        
+        engine = TaskExecutionEngineFactory.create(config);
+        engine.registerHandler(counting);
+        engine.start();
+        for (int i = 0; i < 100 && counting.attempts.get() == 0; i++) {
+            Thread.sleep(50);
+        }
+        assertEquals(1, counting.attempts.get());
+        assertTrue(engine.getAllDeadLetterEntries().get().isEmpty());
     }
     
     // Test handlers

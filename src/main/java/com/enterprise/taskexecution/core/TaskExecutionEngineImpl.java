@@ -86,12 +86,15 @@ public class TaskExecutionEngineImpl implements TaskExecutionEngine {
      */
     private CompletableFuture<TaskResult> enqueue(Task task) {
         CompletableFuture<TaskResult> future = new CompletableFuture<>();
-        finalStatuses.remove(task.getId());
+        TaskStatus previousStatus = finalStatuses.remove(task.getId());
         runningTasks.put(task.getId(), future);
         try {
             queue.enqueue(task);
         } catch (RuntimeException e) {
             runningTasks.remove(task.getId(), future);
+            if (previousStatus != null) {
+                finalStatuses.put(task.getId(), previousStatus);
+            }
             throw e;
         }
         return future;
@@ -397,6 +400,12 @@ public class TaskExecutionEngineImpl implements TaskExecutionEngine {
             runningTasks.remove(task.getId(), future);
             return;
         }
+        Throwable error = throwable != null ? throwable : result.getException();
+        if (!running.get() && error instanceof RejectedExecutionException) {
+            // The pool closed before the handler ran. Keep the stored status so that a restart runs the task.
+            runningTasks.remove(task.getId(), future);
+            return;
+        }
         if (throwable != null) {
             deadLetter(task, "Task execution failed: " + throwable.getMessage(), throwable);
             finish(task, TaskStatus.FAILED, () -> future.completeExceptionally(throwable));
@@ -513,6 +522,9 @@ public class TaskExecutionEngineImpl implements TaskExecutionEngine {
         return CompletableFuture.supplyAsync(() -> {
             if (deadLetterQueue == null) {
                 throw new IllegalStateException("Dead Letter Queue is not enabled");
+            }
+            if (!running.get()) {
+                throw new IllegalStateException("TaskExecutionEngine is not running");
             }
             
             Optional<DeadLetterEntry> entry = deadLetterQueue.getDeadLetterEntry(taskId);

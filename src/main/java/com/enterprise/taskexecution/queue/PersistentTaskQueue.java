@@ -217,6 +217,10 @@ public class PersistentTaskQueue {
     public void markRetrying(Task task) {
         lock.writeLock().lock();
         try {
+            // Cancelling removes the task from storage, so do not store it again
+            if (!taskStorage.containsKey(task.getId())) {
+                return;
+            }
             taskStorage.put(task.getId(), objectMapper.writeValueAsString(task));
             updateTaskStatus(task.getId(), TaskStatus.RETRYING);
         } catch (JsonProcessingException e) {
