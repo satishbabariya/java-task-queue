@@ -401,7 +401,7 @@ public class TaskExecutionEngineImpl implements TaskExecutionEngine {
             return;
         }
         Throwable error = throwable != null ? throwable : result.getException();
-        if (!running.get() && error instanceof RejectedExecutionException) {
+        if (!running.get() && error instanceof AsyncTaskExecutor.PoolRejectedException) {
             // The pool closed before the handler ran. Keep the stored status so that a restart runs the task.
             runningTasks.remove(task.getId(), future);
             return;

@@ -21,6 +21,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -487,6 +488,51 @@ class DeadLetterQueueIntegrationTest {
         }
         assertEquals(1, counting.attempts.get());
         assertTrue(engine.getAllDeadLetterEntries().get().isEmpty());
+    }
+    
+    @Test
+    void testHandlerRejectionDuringStopIsNotRunAgain() throws Exception {
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger attempts = new AtomicInteger();
+        TaskHandler rejecting = new TaskHandler() {
+            @Override
+            public CompletableFuture<TaskResult> handle(Task task) {
+                attempts.incrementAndGet();
+                try {
+                    release.await(15, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return CompletableFuture.completedFuture(TaskResult.failure(
+                    "Downstream is full", new RejectedExecutionException("downstream"), false, 1));
+            }
+            
+            @Override
+            public String getSupportedTaskType() {
+                return "rejecting-task";
+            }
+        };
+        engine.registerHandler(rejecting);
+        Task task = TaskImpl.builder().type("rejecting-task").build();
+        engine.submit(task);
+        for (int i = 0; i < 100 && attempts.get() == 0; i++) {
+            Thread.sleep(20);
+        }
+        
+        CompletableFuture<Void> stopped = engine.stop();
+        for (int i = 0; i < 100 && engine.isRunning(); i++) {
+            Thread.sleep(20);
+        }
+        release.countDown();
+        stopped.get(20, TimeUnit.SECONDS);
+        
+        engine = TaskExecutionEngineFactory.create(config);
+        engine.registerHandler(rejecting);
+        engine.start();
+        Thread.sleep(500);
+        assertEquals(1, attempts.get());
+        assertEquals("RejectedExecutionException",
+            engine.getDeadLetterEntry(task.getId()).get().orElseThrow().getErrorType());
     }
     
     // Test handlers
