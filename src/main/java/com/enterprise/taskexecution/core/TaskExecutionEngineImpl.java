@@ -53,14 +53,7 @@ public class TaskExecutionEngineImpl implements TaskExecutionEngine {
         totalTasksSubmitted.incrementAndGet();
         logger.debug("Submitting task {} of type {}", task.getId(), task.getType());
         
-        // Add to queue
-        queue.enqueue(task);
-        
-        // Start processing if not already running
-        CompletableFuture<TaskResult> future = new CompletableFuture<>();
-        runningTasks.put(task.getId(), future);
-        
-        return future;
+        return enqueue(task);
     }
     
     @Override
@@ -73,11 +66,8 @@ public class TaskExecutionEngineImpl implements TaskExecutionEngine {
         logger.debug("Scheduling task {} of type {} for {}", 
                     task.getId(), task.getType(), task.getScheduledFor());
         
-        queue.enqueue(task);
-        
         CompletableFuture<Void> future = new CompletableFuture<>();
-        CompletableFuture<TaskResult> resultFuture = new CompletableFuture<>();
-        runningTasks.put(task.getId(), resultFuture);
+        CompletableFuture<TaskResult> resultFuture = enqueue(task);
         
         resultFuture.whenComplete((result, throwable) -> {
             if (throwable != null) {
@@ -87,6 +77,23 @@ public class TaskExecutionEngineImpl implements TaskExecutionEngine {
             }
         });
         
+        return future;
+    }
+    
+    /**
+     * Register the task's future before queueing it, so that the queue processor
+     * can never pick up a task whose future does not exist yet.
+     */
+    private CompletableFuture<TaskResult> enqueue(Task task) {
+        CompletableFuture<TaskResult> future = new CompletableFuture<>();
+        finalStatuses.remove(task.getId());
+        runningTasks.put(task.getId(), future);
+        try {
+            queue.enqueue(task);
+        } catch (RuntimeException e) {
+            runningTasks.remove(task.getId(), future);
+            throw e;
+        }
         return future;
     }
     
@@ -232,8 +239,11 @@ public class TaskExecutionEngineImpl implements TaskExecutionEngine {
                 // Shutdown executor
                 executor.shutdown().join();
                 
-                // Close queue
+                // Close queue and DLQ, releasing their database files
                 queue.close();
+                if (deadLetterQueue != null) {
+                    deadLetterQueue.close();
+                }
                 
                 logger.info("TaskExecutionEngine stopped successfully");
             }
@@ -339,6 +349,8 @@ public class TaskExecutionEngineImpl implements TaskExecutionEngine {
         try {
             List<Task> scheduledTasks = queue.getScheduledTasks(Instant.now());
             for (Task task : scheduledTasks) {
+                // No longer pending, so the next poll does not run it a second time
+                queue.updateTaskStatus(task.getId(), TaskStatus.RUNNING);
                 processTask(task);
             }
         } catch (Exception e) {
@@ -347,102 +359,90 @@ public class TaskExecutionEngineImpl implements TaskExecutionEngine {
     }
     
     private void processTask(Task task) {
+        if (isCancelled(task)) {
+            return;
+        }
+        // Tasks recovered from a previous run have no caller waiting, so give them a future
+        CompletableFuture<TaskResult> future =
+            runningTasks.computeIfAbsent(task.getId(), id -> new CompletableFuture<>());
         TaskHandler handler = handlers.get(task.getType());
         if (handler == null) {
             logger.error("No handler found for task type: {}", task.getType());
-            CompletableFuture<TaskResult> future = runningTasks.get(task.getId());
-            if (future != null) {
-                HandlerNotFoundException exception = new HandlerNotFoundException(task.getType());
-                future.completeExceptionally(exception);
-                runningTasks.remove(task.getId());
-                
-                // Move to DLQ if available
-                if (deadLetterQueue != null) {
-                    deadLetterQueue.addToDeadLetterQueue(task, 
-                        "No handler found for task type: " + task.getType(), 
-                        Instant.now());
-                }
-            }
-            queue.updateTaskStatus(task.getId(), TaskStatus.FAILED);
-            finalStatuses.put(task.getId(), TaskStatus.FAILED);
+            HandlerNotFoundException exception = new HandlerNotFoundException(task.getType());
+            deadLetter(task, "No handler found for task type: " + task.getType(), exception);
+            finish(task, TaskStatus.FAILED, () -> future.completeExceptionally(exception));
             return;
         }
         
-        CompletableFuture<TaskResult> future = runningTasks.get(task.getId());
-        if (future != null) {
-            executor.execute(task, handler).whenComplete((result, throwable) -> {
-                if (throwable != null) {
-                    // Terminal failure
-                    future.completeExceptionally(throwable);
-                    queue.updateTaskStatus(task.getId(), TaskStatus.FAILED);
-                    finalStatuses.put(task.getId(), TaskStatus.FAILED);
-                    runningTasks.remove(task.getId());
-                    
-                    // Move to DLQ if available
-                    if (deadLetterQueue != null) {
-                        deadLetterQueue.addToDeadLetterQueue(task, 
-                            "Task execution failed: " + throwable.getMessage(), 
-                            Instant.now());
-                    }
-                } else {
-                    if (result.isSuccess()) {
-                        future.complete(result);
-                        queue.updateTaskStatus(task.getId(), TaskStatus.COMPLETED);
-                        finalStatuses.put(task.getId(), TaskStatus.COMPLETED);
-                        runningTasks.remove(task.getId());
-                    } else if (result.shouldRetry() && task.getRetryCount() < task.getMaxRetries()) {
-                        // Retry task: keep future pending, do not remove runningTasks
-                        Task retryTask = task.withRetryCount(task.getRetryCount() + 1);
-                        queue.enqueue(retryTask);
-                        queue.updateTaskStatus(task.getId(), TaskStatus.RETRYING);
-                        
-                        // Schedule retry execution and handle its completion
-                        executor.schedule(retryTask, handler, task.getRetryDelayMs())
-                            .thenCompose(v -> executor.execute(retryTask, handler))
-                            .whenComplete((retryResult, retryThrowable) -> {
-                                // Complete the original future with the retry result
-                                if (retryThrowable != null) {
-                                    future.completeExceptionally(retryThrowable);
-                                } else {
-                                    future.complete(retryResult);
-                                }
-                                
-                                // Update final status
-                                if (retryResult != null && retryResult.isSuccess()) {
-                                    queue.updateTaskStatus(task.getId(), TaskStatus.COMPLETED);
-                                    finalStatuses.put(task.getId(), TaskStatus.COMPLETED);
-                                } else {
-                                    queue.updateTaskStatus(task.getId(), TaskStatus.FAILED);
-                                    finalStatuses.put(task.getId(), TaskStatus.FAILED);
-                                    
-                                    // Move to DLQ if available
-                                    if (deadLetterQueue != null) {
-                                        String failureReason = retryThrowable != null ? 
-                                            "Retry failed with exception: " + retryThrowable.getMessage() :
-                                            "Retry failed: " + (retryResult != null ? retryResult.getErrorMessage() : "Unknown error");
-                                        deadLetterQueue.addToDeadLetterQueue(task, failureReason, Instant.now());
-                                    }
-                                }
-                                
-                                runningTasks.remove(task.getId());
-                            });
-                    } else {
-                        // Final failure - retries exhausted
-                        future.complete(result);
-                        queue.updateTaskStatus(task.getId(), TaskStatus.FAILED);
-                        finalStatuses.put(task.getId(), TaskStatus.FAILED);
-                        runningTasks.remove(task.getId());
-                        
-                        // Move to DLQ if available
-                        if (deadLetterQueue != null) {
-                            deadLetterQueue.addToDeadLetterQueue(task, 
-                                "Task failed after " + task.getRetryCount() + " retries: " + 
-                                (result != null ? result.getErrorMessage() : "Unknown error"), 
-                                Instant.now());
-                        }
-                    }
-                }
-            });
+        runAttempt(task, handler, future);
+    }
+    
+    /**
+     * Run the handler once. {@code task.getRetryCount()} is the number of retries
+     * used so far, including this attempt.
+     */
+    private void runAttempt(Task task, TaskHandler handler, CompletableFuture<TaskResult> future) {
+        CompletableFuture<TaskResult> execution;
+        try {
+            execution = executor.execute(task, handler);
+        } catch (RejectedExecutionException e) {
+            execution = CompletableFuture.failedFuture(e);
+        }
+        execution.whenComplete((result, throwable) -> onAttemptFinished(task, handler, future, result, throwable));
+    }
+    
+    private void onAttemptFinished(Task task, TaskHandler handler, CompletableFuture<TaskResult> future,
+                                   TaskResult result, Throwable throwable) {
+        if (isCancelled(task)) {
+            runningTasks.remove(task.getId(), future);
+            return;
+        }
+        if (throwable != null) {
+            deadLetter(task, "Task execution failed: " + throwable.getMessage(), throwable);
+            finish(task, TaskStatus.FAILED, () -> future.completeExceptionally(throwable));
+        } else if (result.isSuccess()) {
+            finish(task, TaskStatus.COMPLETED, () -> future.complete(result));
+        } else if (result.shouldRetry() && task.getRetryCount() < task.getMaxRetries()) {
+            scheduleRetry(task.withRetryCount(task.getRetryCount() + 1), handler, future);
+        } else {
+            String reason = task.getRetryCount() > 0
+                ? "Retry failed: " + result.getErrorMessage()
+                : "Task failed after 0 retries: " + result.getErrorMessage();
+            deadLetter(task, reason, result.getException());
+            finish(task, TaskStatus.FAILED, () -> future.complete(result));
+        }
+    }
+    
+    private void scheduleRetry(Task retryTask, TaskHandler handler, CompletableFuture<TaskResult> future) {
+        queue.markRetrying(retryTask);
+        CompletableFuture.delayedExecutor(retryTask.getRetryDelayMs(), TimeUnit.MILLISECONDS).execute(() -> {
+            if (running.get() && !isCancelled(retryTask)) {
+                runAttempt(retryTask, handler, future);
+            }
+        });
+    }
+    
+    private boolean isCancelled(Task task) {
+        return finalStatuses.get(task.getId()) == TaskStatus.CANCELLED;
+    }
+    
+    private void deadLetter(Task task, String reason, Throwable error) {
+        if (deadLetterQueue != null) {
+            deadLetterQueue.addToDeadLetterQueue(task, reason, Instant.now(), error);
+        }
+    }
+    
+    /**
+     * Record a terminal status, then complete the caller's future. The future comes
+     * last so that a caller waiting on it sees the final status and the DLQ entry.
+     */
+    private void finish(Task task, TaskStatus status, Runnable completeFuture) {
+        try {
+            finalStatuses.put(task.getId(), status);
+            queue.updateTaskStatus(task.getId(), status);
+        } finally {
+            runningTasks.remove(task.getId());
+            completeFuture.run();
         }
     }
     
@@ -529,9 +529,18 @@ public class TaskExecutionEngineImpl implements TaskExecutionEngine {
             // Remove from DLQ
             deadLetterQueue.removeFromDeadLetterQueue(taskId);
             
-            // Submit for retry
+            // Submit for retry, putting the entry back if the engine does not accept it
+            CompletableFuture<TaskResult> future;
             try {
-                return submit(retryTask).get();
+                future = submit(retryTask);
+            } catch (RuntimeException e) {
+                deadLetterQueue.addToDeadLetterQueue(originalTask, dlqEntry.getFailureReason(),
+                    dlqEntry.getLastAttemptTime());
+                throw e;
+            }
+            
+            try {
+                return future.get();
             } catch (Exception e) {
                 throw new RuntimeException("Failed to retry task from DLQ", e);
             }

@@ -13,6 +13,9 @@ import org.slf4j.LoggerFactory;
 import java.io.File;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -33,6 +36,17 @@ public class MapDBDeadLetterQueue implements DeadLetterQueue {
     private final int maxCapacity;
     private final boolean enableRetentionPolicy;
     private final long retentionDays;
+    
+    // What statistics need from each stored entry, kept in memory so that reading
+    // them does not deserialize the whole queue
+    private final Map<UUID, EntrySummary> summaries = new ConcurrentHashMap<>();
+    
+    private record EntrySummary(String errorType, String taskType, Instant addedAt) {
+        static EntrySummary of(DeadLetterEntry entry) {
+            return new EntrySummary(entry.getErrorType(), entry.getOriginalTask().getType(),
+                entry.getAddedToDlqTime());
+        }
+    }
     
     // Statistics tracking
     private final AtomicInteger totalAdded = new AtomicInteger(0);
@@ -63,12 +77,24 @@ public class MapDBDeadLetterQueue implements DeadLetterQueue {
         this.dlqStorage = db.hashMap("dlqStorage", Serializer.UUID, Serializer.STRING).createOrOpen();
         this.dlqTimestamps = db.hashMap("dlqTimestamps", Serializer.UUID, Serializer.LONG).createOrOpen();
         
+        for (Map.Entry<UUID, String> stored : dlqStorage.entrySet()) {
+            summaries.put(stored.getKey(), deserializeEntry(stored.getValue())
+                .map(EntrySummary::of)
+                .orElseGet(() -> new EntrySummary("Unknown", "Unknown",
+                    Instant.ofEpochMilli(dlqTimestamps.getOrDefault(stored.getKey(), 0L)))));
+        }
+        
         logger.info("MapDB Dead Letter Queue initialized with capacity: {}, retention: {} days", 
                    maxCapacity, retentionDays);
     }
     
     @Override
     public boolean addToDeadLetterQueue(Task task, String failureReason, Instant lastAttemptTime) {
+        return addToDeadLetterQueue(task, failureReason, lastAttemptTime, null);
+    }
+    
+    @Override
+    public boolean addToDeadLetterQueue(Task task, String failureReason, Instant lastAttemptTime, Throwable error) {
         lock.writeLock().lock();
         try {
             // Check capacity
@@ -79,7 +105,7 @@ public class MapDBDeadLetterQueue implements DeadLetterQueue {
             
             // Create DLQ entry
             DeadLetterEntry entry = DeadLetterEntry.create(task, failureReason, lastAttemptTime, 
-                                                         task.getRetryCount(), null);
+                                                         task.getRetryCount(), rootError(error));
             
             // Serialize and store
             String serializedEntry = objectMapper.writeValueAsString(entry);
@@ -91,6 +117,7 @@ public class MapDBDeadLetterQueue implements DeadLetterQueue {
             
             // Commit transaction
             db.commit();
+            summaries.put(task.getId(), EntrySummary.of(entry));
             
             logger.info("Task {} added to Dead Letter Queue. Reason: {}", task.getId(), failureReason);
             return true;
@@ -168,6 +195,7 @@ public class MapDBDeadLetterQueue implements DeadLetterQueue {
             if (removed != null) {
                 totalRemoved.incrementAndGet();
                 db.commit();
+                summaries.remove(taskId);
                 logger.info("Task {} removed from Dead Letter Queue", taskId);
                 return true;
             }
@@ -187,12 +215,13 @@ public class MapDBDeadLetterQueue implements DeadLetterQueue {
     public int clearDeadLetterQueue() {
         lock.writeLock().lock();
         try {
-            int size = dlqStorage.size();
+            int size = summaries.size();
             dlqStorage.clear();
             dlqTimestamps.clear();
             
             totalRemoved.addAndGet(size);
             db.commit();
+            summaries.clear();
             
             logger.info("Cleared {} entries from Dead Letter Queue", size);
             return size;
@@ -210,7 +239,7 @@ public class MapDBDeadLetterQueue implements DeadLetterQueue {
     public int getDeadLetterQueueSize() {
         lock.readLock().lock();
         try {
-            return dlqStorage.size();
+            return summaries.size();
         } finally {
             lock.readLock().unlock();
         }
@@ -225,27 +254,27 @@ public class MapDBDeadLetterQueue implements DeadLetterQueue {
     public DeadLetterQueueStatistics getStatistics() {
         lock.readLock().lock();
         try {
-            List<DeadLetterEntry> entries = getAllDeadLetterEntries();
+            Collection<EntrySummary> entries = summaries.values();
             
             Map<String, Integer> errorTypeCounts = entries.stream()
                 .collect(Collectors.groupingBy(
-                    DeadLetterEntry::getErrorType,
+                    EntrySummary::errorType,
                     Collectors.collectingAndThen(Collectors.counting(), Math::toIntExact)
                 ));
             
             Map<String, Integer> taskTypeCounts = entries.stream()
                 .collect(Collectors.groupingBy(
-                    entry -> entry.getOriginalTask().getType(),
+                    EntrySummary::taskType,
                     Collectors.collectingAndThen(Collectors.counting(), Math::toIntExact)
                 ));
             
             Instant oldestTime = entries.stream()
-                .map(DeadLetterEntry::getAddedToDlqTime)
+                .map(EntrySummary::addedAt)
                 .min(Instant::compareTo)
                 .orElse(null);
             
             Instant newestTime = entries.stream()
-                .map(DeadLetterEntry::getAddedToDlqTime)
+                .map(EntrySummary::addedAt)
                 .max(Instant::compareTo)
                 .orElse(null);
             
@@ -291,6 +320,7 @@ public class MapDBDeadLetterQueue implements DeadLetterQueue {
             
             if (!toRemove.isEmpty()) {
                 db.commit();
+                summaries.keySet().removeAll(toRemove);
                 logger.info("Cleaned up {} old entries from Dead Letter Queue", toRemove.size());
             }
             
@@ -312,6 +342,15 @@ public class MapDBDeadLetterQueue implements DeadLetterQueue {
         } catch (Exception e) {
             logger.error("Error closing Dead Letter Queue", e);
         }
+    }
+    
+    /** Unwraps the wrappers that futures add, so the entry names the handler's own error. */
+    private static Throwable rootError(Throwable error) {
+        while ((error instanceof ExecutionException || error instanceof CompletionException)
+                && error.getCause() != null) {
+            error = error.getCause();
+        }
+        return error;
     }
     
     private Optional<DeadLetterEntry> deserializeEntry(String serializedEntry) {

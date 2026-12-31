@@ -2,6 +2,7 @@ package com.enterprise.taskexecution.queue;
 
 import com.enterprise.taskexecution.core.Task;
 import com.enterprise.taskexecution.core.TaskStatus;
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.mapdb.DB;
 import org.mapdb.DBMaker;
@@ -79,13 +80,20 @@ public class PersistentTaskQueue {
             // Rebuild indexes from persistent storage
             for (UUID taskId : taskStorage.keySet()) {
                 TaskStatus status = TaskStatus.valueOf(taskStatuses.get(taskId));
+                
+                // The previous process stopped before this task finished, so run it again
+                if (status == TaskStatus.RUNNING || status == TaskStatus.RETRYING) {
+                    status = TaskStatus.PENDING;
+                    taskStatuses.put(taskId, status.name());
+                }
                 statusIndex.get(status).add(taskId);
                 
-                // Add to priority queue if pending
-                if (status == TaskStatus.PENDING) {
+                // Add to priority queue if pending, leaving scheduled tasks to getScheduledTasks
+                if (status == TaskStatus.PENDING && !taskScheduledTimes.containsKey(taskId)) {
                     priorityQueue.offer(taskId);
                 }
             }
+            db.commit();
         } finally {
             lock.writeLock().unlock();
         }
@@ -113,8 +121,9 @@ public class PersistentTaskQueue {
             statusIndex.get(TaskStatus.PENDING).add(taskId);
             updateTypeIndex(task);
             
-            // Add to priority queue if immediate execution
-            if (task.getScheduledFor() == null || task.getScheduledFor().isBefore(Instant.now())) {
+            // Add to priority queue if immediate execution. Scheduled tasks, even overdue
+            // ones, only run through getScheduledTasks so that they cannot be picked up twice
+            if (task.getScheduledFor() == null) {
                 priorityQueue.offer(taskId);
             }
             
@@ -196,6 +205,22 @@ public class PersistentTaskQueue {
             db.rollback();
             logger.error("Failed to update task status for {}", taskId, e);
             throw new RuntimeException("Failed to update task status", e);
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+    
+    /**
+     * Store a task that is waiting for its next retry, with its new retry count.
+     * It stays out of the pending queue: whoever schedules the retry runs it.
+     */
+    public void markRetrying(Task task) {
+        lock.writeLock().lock();
+        try {
+            taskStorage.put(task.getId(), objectMapper.writeValueAsString(task));
+            updateTaskStatus(task.getId(), TaskStatus.RETRYING);
+        } catch (JsonProcessingException e) {
+            throw new RuntimeException("Failed to store retry of task " + task.getId(), e);
         } finally {
             lock.writeLock().unlock();
         }
