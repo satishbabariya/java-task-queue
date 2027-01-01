@@ -234,12 +234,13 @@ public class PersistentTaskQueue {
     
     /**
      * Put a task that was waiting for a retry, or that could not be started, back in line.
-     * Does nothing if the task is already pending or was removed.
+     * Does nothing if the task is already in line or was removed. If this fails at any point,
+     * calling it again completes it.
      */
     public void requeue(UUID taskId) {
         lock.writeLock().lock();
         try {
-            if (taskStorage.containsKey(taskId) && !statusIndex.get(TaskStatus.PENDING).contains(taskId)) {
+            if (taskStorage.containsKey(taskId) && !priorityQueue.contains(taskId)) {
                 updateTaskStatus(taskId, TaskStatus.PENDING);
                 priorityQueue.offer(taskId);
             }
