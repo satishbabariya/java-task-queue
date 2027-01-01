@@ -58,7 +58,8 @@ public interface Task {
     int getRetryCount();
     
     /**
-     * Delay between retries in milliseconds
+     * Delay before the first retry in milliseconds. Later retries wait longer, as the
+     * engine's retry configuration says
      */
     long getRetryDelayMs();
     

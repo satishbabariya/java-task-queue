@@ -27,6 +27,11 @@ public class ConfigValidator {
         // Validate monitoring config
         validateMonitoringConfig(config.getMonitoringConfig(), errors);
         
+        // Validate dead letter queue config
+        if (config.getDlqConfig().isEnabled()) {
+            validateDlqConfig(config.getDlqConfig(), errors);
+        }
+        
         return errors;
     }
     
@@ -103,6 +108,18 @@ public class ConfigValidator {
         if (config.getBaseDelay().compareTo(config.getMaxDelay()) > 0) {
             errors.add(new ValidationError("retry.delayRange", 
                 "Base delay cannot be greater than maximum delay"));
+        }
+    }
+    
+    private void validateDlqConfig(TaskExecutionConfig.DeadLetterQueueConfig config, List<ValidationError> errors) {
+        if (config.getCleanupInterval() != null && config.getCleanupInterval().isNegative()) {
+            errors.add(new ValidationError("dlq.cleanupInterval", 
+                "Cleanup interval cannot be negative"));
+        }
+        
+        if (config.isEnableRetentionPolicy() && config.getRetentionDays() < 0) {
+            errors.add(new ValidationError("dlq.retentionDays", 
+                "Retention days cannot be negative"));
         }
     }
     

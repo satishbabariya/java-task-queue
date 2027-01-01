@@ -23,6 +23,9 @@ public class TaskImpl implements Task {
     private final long retryDelayMs;
     private final long timeoutMs;
     private final Map<String, Object> metadata;
+    // Whether the builder was left to choose these, so the engine's retry configuration applies
+    private final boolean defaultMaxRetries;
+    private final boolean defaultRetryDelay;
     
     @JsonCreator
     public TaskImpl(@JsonProperty("id") UUID id,
@@ -36,6 +39,13 @@ public class TaskImpl implements Task {
                    @JsonProperty("retryDelayMs") long retryDelayMs,
                    @JsonProperty("timeoutMs") long timeoutMs,
                    @JsonProperty("metadata") Map<String, Object> metadata) {
+        this(id, type, payload, priority, createdAt, scheduledFor, maxRetries, retryCount,
+            retryDelayMs, timeoutMs, metadata, false, false);
+    }
+    
+    private TaskImpl(UUID id, String type, Map<String, Object> payload, int priority, Instant createdAt,
+                     Instant scheduledFor, int maxRetries, int retryCount, long retryDelayMs, long timeoutMs,
+                     Map<String, Object> metadata, boolean defaultMaxRetries, boolean defaultRetryDelay) {
         this.id = id;
         this.type = type;
         this.payload = payload;
@@ -47,6 +57,8 @@ public class TaskImpl implements Task {
         this.retryDelayMs = retryDelayMs;
         this.timeoutMs = timeoutMs;
         this.metadata = metadata;
+        this.defaultMaxRetries = defaultMaxRetries;
+        this.defaultRetryDelay = defaultRetryDelay;
     }
     
     @Override
@@ -85,13 +97,25 @@ public class TaskImpl implements Task {
     @Override
     public Task withRetryCount(int retryCount) {
         return new TaskImpl(id, type, payload, priority, createdAt, scheduledFor,
-                           maxRetries, retryCount, retryDelayMs, timeoutMs, metadata);
+                           maxRetries, retryCount, retryDelayMs, timeoutMs, metadata,
+                           defaultMaxRetries, defaultRetryDelay);
     }
     
     @Override
     public Task withScheduledFor(Instant scheduledFor) {
         return new TaskImpl(id, type, payload, priority, createdAt, scheduledFor,
-                           maxRetries, retryCount, retryDelayMs, timeoutMs, metadata);
+                           maxRetries, retryCount, retryDelayMs, timeoutMs, metadata,
+                           defaultMaxRetries, defaultRetryDelay);
+    }
+    
+    /**
+     * This task with the given retry settings in place of those its builder did not set
+     */
+    Task withRetryDefaults(int maxRetries, long retryDelayMs) {
+        return new TaskImpl(id, type, payload, priority, createdAt, scheduledFor,
+                           defaultMaxRetries ? maxRetries : this.maxRetries, retryCount,
+                           defaultRetryDelay ? retryDelayMs : this.retryDelayMs, timeoutMs, metadata,
+                           false, false);
     }
     
     /**
@@ -109,6 +133,8 @@ public class TaskImpl implements Task {
         private long retryDelayMs = 5000; // 5 seconds
         private long timeoutMs = 30000; // 30 seconds
         private Map<String, Object> metadata;
+        private boolean defaultMaxRetries = true;
+        private boolean defaultRetryDelay = true;
         
         public Builder id(UUID id) {
             this.id = id;
@@ -140,8 +166,12 @@ public class TaskImpl implements Task {
             return this;
         }
         
+        /**
+         * Overrides the engine's RetryConfig for this task
+         */
         public Builder maxRetries(int maxRetries) {
             this.maxRetries = maxRetries;
+            this.defaultMaxRetries = false;
             return this;
         }
         
@@ -150,8 +180,13 @@ public class TaskImpl implements Task {
             return this;
         }
         
+        /**
+         * Delay before the first retry. Overrides the base delay in the engine's RetryConfig,
+         * whose backoff multiplier and maximum delay still apply to later retries.
+         */
         public Builder retryDelayMs(long retryDelayMs) {
             this.retryDelayMs = retryDelayMs;
+            this.defaultRetryDelay = false;
             return this;
         }
         
@@ -170,7 +205,8 @@ public class TaskImpl implements Task {
                 throw new IllegalArgumentException("Task type is required");
             }
             return new TaskImpl(id, type, payload, priority, createdAt, scheduledFor,
-                               maxRetries, retryCount, retryDelayMs, timeoutMs, metadata);
+                               maxRetries, retryCount, retryDelayMs, timeoutMs, metadata,
+                           defaultMaxRetries, defaultRetryDelay);
         }
     }
     

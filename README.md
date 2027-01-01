@@ -92,10 +92,26 @@ TaskExecutionConfig config = TaskExecutionConfig.builder()
     .monitoringConfig(new TaskExecutionConfig.MonitoringConfig(
         true, true, Duration.ofMinutes(1), false
     ))
+    .dlqConfig(new TaskExecutionConfig.DeadLetterQueueConfig(
+        true, "dlq.db", 10000, true, 30, Duration.ofHours(6)
+    ))
     .build();
 
 TaskExecutionEngine engine = TaskExecutionEngineFactory.create(config);
 ```
+
+The engine starts tasks as soon as a thread is free, on up to the maximum pool size of threads
+(16 above). Each running task uses one thread. The rest wait in the persistent queue, highest
+priority first.
+
+`RetryConfig` sets the number of retries and the base delay for tasks that do not choose their own
+with `maxRetries(...)` and `retryDelayMs(...)`. For every task, each retry waits `backoffMultiplier`
+times longer than the one before, up to `maxDelay` or the task's own delay if that is longer. Jitter
+adds up to 10% on top.
+
+Failed tasks older than the retention period (30 days above) are deleted from the dead letter queue
+when the engine starts and then once per cleanup interval. To keep them, turn the retention policy
+off or set the interval to `Duration.ZERO`.
 
 ### Custom Configuration
 

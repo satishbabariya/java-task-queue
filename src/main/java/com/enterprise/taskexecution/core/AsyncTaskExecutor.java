@@ -5,7 +5,10 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Instant;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -16,7 +19,10 @@ public class AsyncTaskExecutor {
     private static final Logger logger = LoggerFactory.getLogger(AsyncTaskExecutor.class);
     
     private final ThreadPoolExecutor executor;
-    private final ScheduledExecutorService scheduler;
+    private final ScheduledThreadPoolExecutor scheduler;
+    private final int corePoolSize;
+    private final AtomicInteger occupiedThreads = new AtomicInteger(0);
+    private volatile Runnable threadFreeListener = () -> { };
     private final AtomicLong totalTasksExecuted = new AtomicLong(0);
     private final AtomicLong totalTasksCompleted = new AtomicLong(0);
     private final AtomicLong totalTasksFailed = new AtomicLong(0);
@@ -26,6 +32,7 @@ public class AsyncTaskExecutor {
                            long keepAliveTime, TimeUnit unit,
                            BlockingQueue<Runnable> workQueue) {
         
+        this.corePoolSize = corePoolSize;
         this.executor = new ThreadPoolExecutor(
             corePoolSize,
             maximumPoolSize,
@@ -36,61 +43,134 @@ public class AsyncTaskExecutor {
             new TaskRejectedExecutionHandler()
         );
         
-        this.scheduler = Executors.newScheduledThreadPool(2, new TaskThreadFactory());
+        this.scheduler = new ScheduledThreadPoolExecutor(2, new TaskThreadFactory());
+        this.scheduler.setRemoveOnCancelPolicy(true); // drop the timers of finished tasks
         
         logger.info("AsyncTaskExecutor initialized with core={}, max={}, keepAlive={}ms", 
                    corePoolSize, maximumPoolSize, keepAliveTime);
     }
     
     /**
-     * Execute a task asynchronously
+     * Execute a task asynchronously. The task holds one pool thread until its handler
+     * is done, even if it is reported as timed out before that.
+     * 
+     * @throws RejectedExecutionException if the pool is shut down, or full with a full work queue
      */
     public CompletableFuture<TaskResult> execute(Task task, TaskHandler handler) {
-        totalTasksExecuted.incrementAndGet();
-        
-        CompletableFuture<TaskResult> future = CompletableFuture.supplyAsync(() -> {
-            long startTime = System.currentTimeMillis();
-            try {
-                logger.debug("Executing task {} of type {}", task.getId(), task.getType());
-                
-                // Execute with timeout. Ensure handler execution is also bounded when handler blocks
-                CompletableFuture<TaskResult> handlerFuture = CompletableFuture.supplyAsync(() -> {
-                    try {
-                        return handler.handle(task).get();
-                    } catch (Exception e) {
-                        throw new CompletionException(e);
-                    }
-                }, executor);
-                TaskResult result = handlerFuture.get(task.getTimeoutMs(), TimeUnit.MILLISECONDS);
-                
-                long executionTime = System.currentTimeMillis() - startTime;
-                totalExecutionTime.addAndGet(executionTime);
-                
-                if (result.isSuccess()) {
-                    totalTasksCompleted.incrementAndGet();
-                    logger.debug("Task {} completed successfully in {}ms", task.getId(), executionTime);
-                } else {
-                    totalTasksFailed.incrementAndGet();
-                    logger.warn("Task {} failed: {}", task.getId(), result.getErrorMessage());
+        CompletableFuture<TaskResult> future = new CompletableFuture<>();
+        occupyThread();
+        try {
+            executor.execute(() -> {
+                try {
+                    runHandler(task, handler, future);
+                } finally {
+                    releaseThread();
+                    threadFreeListener.run();
                 }
-                
-                return result;
-                
-            } catch (TimeoutException e) {
-                totalTasksFailed.incrementAndGet();
-                long executionTime = System.currentTimeMillis() - startTime;
-                logger.error("Task {} timed out after {}ms", task.getId(), executionTime);
-                return TaskResult.failure("Task execution timed out", e, true, executionTime);
-                
-            } catch (Exception e) {
-                totalTasksFailed.incrementAndGet();
-                long executionTime = System.currentTimeMillis() - startTime;
-                logger.error("Task {} execution failed", task.getId(), e);
-                return TaskResult.failure("Task execution failed: " + e.getMessage(), e, true, executionTime);
-            }
-        }, executor);
-        
+            });
+        } catch (RejectedExecutionException e) {
+            releaseThread();
+            throw e;
+        }
+        totalTasksExecuted.incrementAndGet();
         return future;
+    }
+    
+    private void runHandler(Task task, TaskHandler handler, CompletableFuture<TaskResult> future) {
+        if (executor.isShutdown()) {
+            future.completeExceptionally(new PoolRejectedException("Task execution rejected - shutting down"));
+            return;
+        }
+        logger.debug("Executing task {} of type {}", task.getId(), task.getType());
+        long startTime = System.currentTimeMillis();
+        // Set by whichever comes first, the handler or the timeout
+        AtomicBoolean finished = new AtomicBoolean(false);
+        // Not on the timer thread: completing the future runs the caller's code
+        ScheduledFuture<?> timer = scheduler.schedule(
+            () -> ForkJoinPool.commonPool().execute(() -> timeOut(task, startTime, finished, future)),
+            task.getTimeoutMs(), TimeUnit.MILLISECONDS);
+        
+        TaskResult result;
+        try {
+            CompletableFuture<TaskResult> handlerFuture = handler.handle(task);
+            long remainingMs = task.getTimeoutMs() - (System.currentTimeMillis() - startTime);
+            result = Objects.requireNonNull(
+                handlerFuture.get(Math.max(0, remainingMs), TimeUnit.MILLISECONDS), "Handler returned no result");
+        } catch (TimeoutException e) {
+            timer.cancel(false);
+            timeOut(task, startTime, finished, future);
+            return;
+        } catch (Throwable e) {
+            logger.error("Task {} execution failed", task.getId(), e);
+            ExecutionException error = new ExecutionException(e);
+            result = TaskResult.failure("Task execution failed: " + error.getMessage(), error, true,
+                System.currentTimeMillis() - startTime);
+        } finally {
+            // An interrupt is meant for the handler. Left set, it would break the database
+            // files when this thread stores the result
+            Thread.interrupted();
+        }
+        timer.cancel(false);
+        
+        if (!finished.compareAndSet(false, true)) {
+            return;
+        }
+        long executionTime = System.currentTimeMillis() - startTime;
+        totalExecutionTime.addAndGet(executionTime);
+        if (result.isSuccess()) {
+            totalTasksCompleted.incrementAndGet();
+            logger.debug("Task {} completed successfully in {}ms", task.getId(), executionTime);
+        } else {
+            totalTasksFailed.incrementAndGet();
+            logger.warn("Task {} failed: {}", task.getId(), result.getErrorMessage());
+        }
+        future.complete(result);
+    }
+    
+    private void timeOut(Task task, long startTime, AtomicBoolean finished, CompletableFuture<TaskResult> future) {
+        if (!finished.compareAndSet(false, true)) {
+            return;
+        }
+        totalTasksFailed.incrementAndGet();
+        long executionTime = System.currentTimeMillis() - startTime;
+        logger.error("Task {} timed out after {}ms", task.getId(), executionTime);
+        future.complete(TaskResult.failure("Task execution timed out",
+            new TimeoutException("No result within " + task.getTimeoutMs() + "ms"), true, executionTime));
+    }
+    
+    /**
+     * Whether a task would get a thread now, rather than wait in the work queue
+     */
+    boolean hasFreeThread() {
+        return occupiedThreads.get() < executor.getMaximumPoolSize();
+    }
+    
+    /**
+     * Set what to run each time a thread becomes free
+     */
+    void setThreadFreeListener(Runnable listener) {
+        this.threadFreeListener = listener;
+    }
+    
+    private synchronized void occupyThread() {
+        occupiedThreads.incrementAndGet();
+        resizePool();
+    }
+    
+    private synchronized void releaseThread() {
+        occupiedThreads.decrementAndGet();
+        resizePool();
+    }
+    
+    /**
+     * A ThreadPoolExecutor only grows past its core size once its work queue is full. Raise
+     * the core size with demand instead, so that the pool uses its maximum size under load.
+     */
+    private void resizePool() {
+        int size = Math.max(corePoolSize, Math.min(occupiedThreads.get(), executor.getMaximumPoolSize()));
+        if (size != executor.getCorePoolSize()) {
+            executor.setCorePoolSize(size);
+        }
     }
     
     /**
@@ -154,7 +234,7 @@ public class AsyncTaskExecutor {
             
             @Override
             public int getCorePoolSize() {
-                return executor.getCorePoolSize();
+                return corePoolSize;
             }
             
             @Override
@@ -182,7 +262,6 @@ public class AsyncTaskExecutor {
             logger.info("Shutting down AsyncTaskExecutor...");
             
             executor.shutdown();
-            scheduler.shutdown();
             
             try {
                 if (!executor.awaitTermination(30, TimeUnit.SECONDS)) {
@@ -190,6 +269,8 @@ public class AsyncTaskExecutor {
                     executor.shutdownNow();
                 }
                 
+                // Only now, because running tasks still need their timeouts
+                scheduler.shutdown();
                 if (!scheduler.awaitTermination(10, TimeUnit.SECONDS)) {
                     logger.warn("Scheduler did not terminate gracefully, forcing shutdown");
                     scheduler.shutdownNow();

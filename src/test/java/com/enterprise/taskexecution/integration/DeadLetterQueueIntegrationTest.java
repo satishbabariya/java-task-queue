@@ -465,12 +465,13 @@ class DeadLetterQueueIntegrationTest {
         engine.registerHandler(blocking);
         engine.registerHandler(counting);
         
-        // Each running task holds two of the four pool threads
-        engine.submit(TaskImpl.builder().type("blocking-task").priority(1).build());
-        engine.submit(TaskImpl.builder().type("blocking-task").priority(1).build());
+        // Fill all eight pool threads
+        for (int i = 0; i < 8; i++) {
+            engine.submit(TaskImpl.builder().type("blocking-task").priority(1).build());
+        }
         Task waiting = TaskImpl.builder().type("counting-task").maxRetries(0).build();
         engine.submit(waiting);
-        for (int i = 0; i < 100 && engine.getTasksByStatus(TaskStatus.RUNNING).get().size() < 3; i++) {
+        for (int i = 0; i < 100 && engine.getTasksByStatus(TaskStatus.RUNNING).get().size() < 8; i++) {
             Thread.sleep(20);
         }
         

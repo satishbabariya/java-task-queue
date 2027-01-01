@@ -28,6 +28,9 @@ public class MapDBDeadLetterQueue implements DeadLetterQueue {
     
     private static final Logger logger = LoggerFactory.getLogger(MapDBDeadLetterQueue.class);
     
+    // About a million years. Keeps a "forever" such as Long.MAX_VALUE from overflowing
+    private static final long MAX_RETENTION_DAYS = 365_000_000L;
+    
     private final DB db;
     private final Map<UUID, String> dlqStorage;
     private final Map<UUID, Long> dlqTimestamps;
@@ -303,7 +306,8 @@ public class MapDBDeadLetterQueue implements DeadLetterQueue {
         
         lock.writeLock().lock();
         try {
-            Instant cutoffTime = Instant.now().minusSeconds(retentionDays * 24 * 60 * 60);
+            Instant cutoffTime = Instant.now().minusSeconds(
+                Math.min(retentionDays, MAX_RETENTION_DAYS) * 24 * 60 * 60);
             List<UUID> toRemove = new ArrayList<>();
             
             for (Map.Entry<UUID, Long> entry : dlqTimestamps.entrySet()) {

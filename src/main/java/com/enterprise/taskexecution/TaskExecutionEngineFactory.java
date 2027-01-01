@@ -53,7 +53,8 @@ public class TaskExecutionEngineFactory {
             PersistentTaskQueue queue = createQueue(config.getQueueConfig());
             AsyncTaskExecutor executor = createExecutor(config.getExecutorConfig());
             DeadLetterQueue deadLetterQueue = createDeadLetterQueue(config.getDlqConfig());
-            TaskExecutionEngine engine = new TaskExecutionEngineImpl(queue, executor, deadLetterQueue);
+            TaskExecutionEngine engine = new TaskExecutionEngineImpl(queue, executor, deadLetterQueue,
+                config.getRetryConfig(), config.getDlqConfig().getCleanupInterval());
             
             // Setup monitoring if enabled
             if (config.getMonitoringConfig().isEnableMetrics()) {
