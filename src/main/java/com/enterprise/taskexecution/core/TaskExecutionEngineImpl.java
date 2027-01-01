@@ -38,7 +38,9 @@ public class TaskExecutionEngineImpl implements TaskExecutionEngine {
     private final Duration dlqCleanupInterval;
     private final AtomicBoolean dispatchRequested = new AtomicBoolean(false);
     
-    private volatile ScheduledExecutorService scheduler;
+    private ScheduledExecutorService scheduler;
+    // Its own thread, because working through a backlog must not hold up the scheduler
+    private volatile ScheduledExecutorService dispatcher;
     private ScheduledFuture<?> queueProcessor;
     private ScheduledFuture<?> scheduledTaskProcessor;
     
@@ -223,7 +225,8 @@ public class TaskExecutionEngineImpl implements TaskExecutionEngine {
             
             // Start queue processor. New tasks and freed threads trigger it right away,
             // so this only picks up what they missed
-            queueProcessor = scheduler.scheduleWithFixedDelay(
+            dispatcher = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "task-dispatcher"));
+            queueProcessor = dispatcher.scheduleWithFixedDelay(
                 this::processQueue, 0, 100, TimeUnit.MILLISECONDS);
             
             // Start scheduled task processor
@@ -255,12 +258,15 @@ public class TaskExecutionEngineImpl implements TaskExecutionEngine {
                     scheduledTaskProcessor.cancel(false);
                 }
                 
-                // Shutdown scheduler
-                if (scheduler != null) {
-                    scheduler.shutdown();
+                // Shutdown scheduler and dispatcher
+                for (ScheduledExecutorService service : Arrays.asList(scheduler, dispatcher)) {
+                    if (service == null) {
+                        continue;
+                    }
+                    service.shutdown();
                     try {
-                        if (!scheduler.awaitTermination(10, TimeUnit.SECONDS)) {
-                            scheduler.shutdownNow();
+                        if (!service.awaitTermination(10, TimeUnit.SECONDS)) {
+                            service.shutdownNow();
                         }
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
@@ -369,10 +375,10 @@ public class TaskExecutionEngineImpl implements TaskExecutionEngine {
     }
     
     /**
-     * Run processQueue soon on the scheduler thread, unless that is already about to happen
+     * Run processQueue soon on the dispatcher thread, unless that is already about to happen
      */
     private void requestDispatch() {
-        ScheduledExecutorService dispatcher = scheduler; // null while start() is still under way
+        ScheduledExecutorService dispatcher = this.dispatcher; // null while start() is under way
         if (running.get() && dispatcher != null && dispatchRequested.compareAndSet(false, true)) {
             try {
                 dispatcher.execute(this::processQueue);
@@ -386,7 +392,7 @@ public class TaskExecutionEngineImpl implements TaskExecutionEngine {
      * Start queued tasks while there are threads to run them. The rest stays in the
      * persistent queue, where priorities apply and the thread pool cannot reject it.
      */
-    private synchronized void processQueue() {
+    private void processQueue() {
         dispatchRequested.set(false);
         try {
             while (running.get() && executor.hasFreeThread()) {
@@ -452,7 +458,7 @@ public class TaskExecutionEngineImpl implements TaskExecutionEngine {
             execution = executor.execute(task, handler);
         } catch (RejectedExecutionException e) {
             if (running.get()) {
-                queue.requeue(task.getId());
+                requeue(task.getId());
                 return false;
             }
             execution = CompletableFuture.failedFuture(e);
@@ -494,16 +500,24 @@ public class TaskExecutionEngineImpl implements TaskExecutionEngine {
         logger.debug("Retrying task {} in {}ms", task.getId(), delay.toMillis());
         queue.markRetrying(task.withRetryCount(task.getRetryCount() + 1));
         CompletableFuture.delayedExecutor(delay.toMillis(), TimeUnit.MILLISECONDS).execute(() -> {
-            if (!running.get()) {
-                return; // stored as retrying, so a restart runs it
-            }
-            try {
-                queue.requeue(task.getId());
-                requestDispatch();
-            } catch (RuntimeException e) {
-                logger.error("Failed to queue retry of task {}", task.getId(), e);
-            }
+            requeue(task.getId());
+            requestDispatch();
         });
+    }
+    
+    /**
+     * Put a task back in line, trying again each second for as long as storage fails
+     */
+    private void requeue(UUID taskId) {
+        if (!running.get()) {
+            return; // stored as unfinished, so a restart runs it
+        }
+        try {
+            queue.requeue(taskId);
+        } catch (RuntimeException e) {
+            logger.error("Failed to queue task {} again, trying again in a second", taskId, e);
+            CompletableFuture.delayedExecutor(1, TimeUnit.SECONDS).execute(() -> requeue(taskId));
+        }
     }
     
     /**

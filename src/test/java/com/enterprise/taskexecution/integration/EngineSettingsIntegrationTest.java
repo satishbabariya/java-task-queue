@@ -3,6 +3,7 @@ package com.enterprise.taskexecution.integration;
 import com.enterprise.taskexecution.TaskExecutionEngineFactory;
 import com.enterprise.taskexecution.config.TaskExecutionConfig;
 import com.enterprise.taskexecution.core.*;
+import com.enterprise.taskexecution.queue.PersistentTaskQueue;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -14,6 +15,7 @@ import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
 /**
@@ -124,7 +126,57 @@ class EngineSettingsIntegrationTest {
         assertTrue(next.get(5, TimeUnit.SECONDS).isSuccess());
     }
     
+    @Test
+    void testTimeoutIsReportedWhileTheCommonPoolIsBlocked() throws Exception {
+        start(config(1, 1, 100));
+        CountDownLatch release = new CountDownLatch(1);
+        handle(task -> {
+            await(release);
+            return SUCCESS;
+        });
+        for (int i = 0; i < ForkJoinPool.commonPool().getParallelism(); i++) {
+            ForkJoinPool.commonPool().execute(() -> await(release));
+        }
+        
+        try {
+            TaskResult result = engine.submit(task().timeoutMs(100).maxRetries(0).build()).get(5, TimeUnit.SECONDS);
+            assertInstanceOf(TimeoutException.class, result.getException());
+        } finally {
+            release.countDown();
+        }
+    }
+    
+    @Test
+    void testRetrySurvivesAStorageErrorWhenItIsQueued() throws Exception {
+        AtomicBoolean failed = new AtomicBoolean();
+        PersistentTaskQueue queue = new PersistentTaskQueue(newFile()) {
+            @Override
+            public void requeue(UUID taskId) {
+                if (failed.compareAndSet(false, true)) {
+                    throw new RuntimeException("Simulated storage error");
+                }
+                super.requeue(taskId);
+            }
+        };
+        engine = new TaskExecutionEngineImpl(queue,
+            new AsyncTaskExecutor(1, 1, 1, TimeUnit.SECONDS, new LinkedBlockingQueue<>(1)), null);
+        engine.start();
+        handle(task -> task.getRetryCount() == 0 ? FAILURE : SUCCESS);
+        
+        assertTrue(engine.submit(task().retryDelayMs(10).build()).get(5, TimeUnit.SECONDS).isSuccess());
+        assertTrue(failed.get());
+    }
+    
     // Retry configuration
+    
+    @Test
+    void testBackoffMultiplierMustBeFiniteAndPositive() {
+        for (double multiplier : new double[] {Double.NaN, Double.POSITIVE_INFINITY, 0}) {
+            TaskExecutionConfig config = config(2, 4, 100).retryConfig(new TaskExecutionConfig.RetryConfig(
+                3, Duration.ofSeconds(1), multiplier, Duration.ofSeconds(5), true)).build();
+            assertThrows(IllegalArgumentException.class, () -> TaskExecutionEngineFactory.create(config));
+        }
+    }
     
     @Test
     void testRetryConfigAppliesToTasksWithoutTheirOwnSettings() throws Exception {

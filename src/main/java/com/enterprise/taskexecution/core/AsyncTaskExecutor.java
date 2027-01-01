@@ -20,6 +20,8 @@ public class AsyncTaskExecutor {
     
     private final ThreadPoolExecutor executor;
     private final ScheduledThreadPoolExecutor scheduler;
+    // Reports timeouts, which runs the caller's code and so must not hold up the timers
+    private final ExecutorService timeoutReporter = Executors.newCachedThreadPool(new TaskThreadFactory());
     private final int corePoolSize;
     private final AtomicInteger occupiedThreads = new AtomicInteger(0);
     private volatile Runnable threadFreeListener = () -> { };
@@ -85,20 +87,26 @@ public class AsyncTaskExecutor {
         long startTime = System.currentTimeMillis();
         // Set by whichever comes first, the handler or the timeout
         AtomicBoolean finished = new AtomicBoolean(false);
-        // Not on the timer thread: completing the future runs the caller's code
-        ScheduledFuture<?> timer = scheduler.schedule(
-            () -> ForkJoinPool.commonPool().execute(() -> timeOut(task, startTime, finished, future)),
-            task.getTimeoutMs(), TimeUnit.MILLISECONDS);
+        ScheduledFuture<?> timer = scheduler.schedule(() -> {
+            if (finished.compareAndSet(false, true)) {
+                timeoutReporter.execute(() -> reportTimeout(task, startTime, future));
+            }
+        }, task.getTimeoutMs(), TimeUnit.MILLISECONDS);
         
         TaskResult result;
         try {
             CompletableFuture<TaskResult> handlerFuture = handler.handle(task);
             long remainingMs = task.getTimeoutMs() - (System.currentTimeMillis() - startTime);
+            if (remainingMs < 0) {
+                throw new TimeoutException(); // too late, even if the result is there
+            }
             result = Objects.requireNonNull(
-                handlerFuture.get(Math.max(0, remainingMs), TimeUnit.MILLISECONDS), "Handler returned no result");
+                handlerFuture.get(remainingMs, TimeUnit.MILLISECONDS), "Handler returned no result");
         } catch (TimeoutException e) {
             timer.cancel(false);
-            timeOut(task, startTime, finished, future);
+            if (finished.compareAndSet(false, true)) {
+                reportTimeout(task, startTime, future);
+            }
             return;
         } catch (Throwable e) {
             logger.error("Task {} execution failed", task.getId(), e);
@@ -127,10 +135,7 @@ public class AsyncTaskExecutor {
         future.complete(result);
     }
     
-    private void timeOut(Task task, long startTime, AtomicBoolean finished, CompletableFuture<TaskResult> future) {
-        if (!finished.compareAndSet(false, true)) {
-            return;
-        }
+    private void reportTimeout(Task task, long startTime, CompletableFuture<TaskResult> future) {
         totalTasksFailed.incrementAndGet();
         long executionTime = System.currentTimeMillis() - startTime;
         logger.error("Task {} timed out after {}ms", task.getId(), executionTime);
@@ -274,6 +279,10 @@ public class AsyncTaskExecutor {
                 if (!scheduler.awaitTermination(10, TimeUnit.SECONDS)) {
                     logger.warn("Scheduler did not terminate gracefully, forcing shutdown");
                     scheduler.shutdownNow();
+                }
+                timeoutReporter.shutdown();
+                if (!timeoutReporter.awaitTermination(10, TimeUnit.SECONDS)) {
+                    timeoutReporter.shutdownNow();
                 }
                 
                 logger.info("AsyncTaskExecutor shutdown completed");

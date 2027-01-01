@@ -188,6 +188,9 @@ public class PersistentTaskQueue {
             TaskStatus oldStatus = oldStatusStr != null ? TaskStatus.valueOf(oldStatusStr) : null;
             
             taskStatuses.put(taskId, status.name());
+            db.commit();
+            
+            // Only after the commit, so that a failed one leaves the indexes as they were
             if (oldStatus != null) {
                 statusIndex.get(oldStatus).remove(taskId);
             }
@@ -198,7 +201,6 @@ public class PersistentTaskQueue {
                 priorityQueue.remove(taskId);
             }
             
-            db.commit();
             logger.debug("Task {} status updated from {} to {}", taskId, oldStatus, status);
             
         } catch (Exception e) {

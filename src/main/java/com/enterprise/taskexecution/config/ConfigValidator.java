@@ -95,9 +95,9 @@ public class ConfigValidator {
                 "Base delay cannot be negative"));
         }
         
-        if (config.getBackoffMultiplier() <= 0) {
+        if (!Double.isFinite(config.getBackoffMultiplier()) || config.getBackoffMultiplier() <= 0) {
             errors.add(new ValidationError("retry.backoffMultiplier", 
-                "Backoff multiplier must be greater than 0"));
+                "Backoff multiplier must be a finite number greater than 0"));
         }
         
         if (config.getMaxDelay().isNegative()) {
