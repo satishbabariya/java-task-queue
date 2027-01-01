@@ -88,7 +88,7 @@ public class PersistentTaskQueue {
                 }
                 statusIndex.get(status).add(taskId);
                 
-                // Add to priority queue if pending, leaving scheduled tasks to getScheduledTasks
+                // Add to priority queue if pending, leaving scheduled tasks to promoteDueTasks
                 if (status == TaskStatus.PENDING && !taskScheduledTimes.containsKey(taskId)) {
                     priorityQueue.offer(taskId);
                 }
@@ -122,7 +122,7 @@ public class PersistentTaskQueue {
             updateTypeIndex(task);
             
             // Add to priority queue if immediate execution. Scheduled tasks, even overdue
-            // ones, only run through getScheduledTasks so that they cannot be picked up twice
+            // ones, only run through promoteDueTasks so that they cannot be picked up twice
             if (task.getScheduledFor() == null) {
                 priorityQueue.offer(taskId);
             }
@@ -188,6 +188,9 @@ public class PersistentTaskQueue {
             TaskStatus oldStatus = oldStatusStr != null ? TaskStatus.valueOf(oldStatusStr) : null;
             
             taskStatuses.put(taskId, status.name());
+            db.commit();
+            
+            // Only after the commit, so that a failed one leaves the indexes as they were
             if (oldStatus != null) {
                 statusIndex.get(oldStatus).remove(taskId);
             }
@@ -198,7 +201,6 @@ public class PersistentTaskQueue {
                 priorityQueue.remove(taskId);
             }
             
-            db.commit();
             logger.debug("Task {} status updated from {} to {}", taskId, oldStatus, status);
             
         } catch (Exception e) {
@@ -225,6 +227,52 @@ public class PersistentTaskQueue {
             updateTaskStatus(task.getId(), TaskStatus.RETRYING);
         } catch (JsonProcessingException e) {
             throw new RuntimeException("Failed to store retry of task " + task.getId(), e);
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+    
+    /**
+     * Put a task that was waiting for a retry, or that could not be started, back in line.
+     * Does nothing if the task is already in line or was removed. If this fails at any point,
+     * calling it again completes it.
+     */
+    public void requeue(UUID taskId) {
+        lock.writeLock().lock();
+        try {
+            if (taskStorage.containsKey(taskId) && !priorityQueue.contains(taskId)) {
+                updateTaskStatus(taskId, TaskStatus.PENDING);
+                priorityQueue.offer(taskId);
+            }
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+    
+    /**
+     * Move scheduled tasks that are due into the priority queue
+     * 
+     * @return the number of tasks moved
+     */
+    public int promoteDueTasks(Instant now) {
+        lock.writeLock().lock();
+        try {
+            List<UUID> due = taskScheduledTimes.entrySet().stream()
+                .filter(entry -> entry.getValue() <= now.toEpochMilli())
+                .map(Map.Entry::getKey)
+                .filter(taskId -> statusIndex.get(TaskStatus.PENDING).contains(taskId))
+                .collect(Collectors.toList());
+            if (due.isEmpty()) {
+                return 0;
+            }
+            // Without its scheduled time a task is an ordinary pending one, also after a restart
+            due.forEach(taskScheduledTimes::remove);
+            db.commit();
+            priorityQueue.addAll(due);
+            return due.size();
+        } catch (Exception e) {
+            db.rollback();
+            throw new RuntimeException("Failed to promote scheduled tasks", e);
         } finally {
             lock.writeLock().unlock();
         }

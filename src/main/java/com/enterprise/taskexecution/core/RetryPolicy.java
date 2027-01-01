@@ -32,10 +32,18 @@ public interface RetryPolicy {
         private final double backoffMultiplier;
         private final Duration maxDelay;
         private final Predicate<Throwable> retryableExceptions;
+        private final boolean enableJitter;
         
         public DefaultRetryPolicy(int maxRetries, Duration baseDelay, 
                                 double backoffMultiplier, Duration maxDelay,
                                 Predicate<Throwable> retryableExceptions) {
+            this(maxRetries, baseDelay, backoffMultiplier, maxDelay, retryableExceptions, true);
+        }
+        
+        public DefaultRetryPolicy(int maxRetries, Duration baseDelay, 
+                                double backoffMultiplier, Duration maxDelay,
+                                Predicate<Throwable> retryableExceptions, boolean enableJitter) {
+            this.enableJitter = enableJitter;
             this.maxRetries = maxRetries;
             this.baseDelay = baseDelay;
             this.backoffMultiplier = backoffMultiplier;
@@ -68,8 +76,9 @@ public interface RetryPolicy {
             long actualDelay = Math.min(delayMs, maxDelayMs);
             
             // Add jitter to prevent thundering herd
-            long jitter = (long) (actualDelay * 0.1 * Math.random());
-            actualDelay += jitter;
+            if (enableJitter) {
+                actualDelay += (long) (actualDelay * 0.1 * Math.random());
+            }
             
             return Duration.ofMillis(actualDelay);
         }
@@ -89,6 +98,7 @@ public interface RetryPolicy {
         private double backoffMultiplier = 2.0;
         private Duration maxDelay = Duration.ofMinutes(5);
         private Predicate<Throwable> retryableExceptions = ex -> true;
+        private boolean enableJitter = true;
         
         public Builder maxRetries(int maxRetries) {
             this.maxRetries = maxRetries;
@@ -115,8 +125,16 @@ public interface RetryPolicy {
             return this;
         }
         
+        /**
+         * Whether to lengthen each delay by a random amount of up to 10%, on by default
+         */
+        public Builder enableJitter(boolean enableJitter) {
+            this.enableJitter = enableJitter;
+            return this;
+        }
+        
         public RetryPolicy build() {
-            return new DefaultRetryPolicy(maxRetries, baseDelay, backoffMultiplier, maxDelay, retryableExceptions);
+            return new DefaultRetryPolicy(maxRetries, baseDelay, backoffMultiplier, maxDelay, retryableExceptions, enableJitter);
         }
     }
     
