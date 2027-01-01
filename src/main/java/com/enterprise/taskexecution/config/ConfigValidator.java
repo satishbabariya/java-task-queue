@@ -82,6 +82,11 @@ public class ConfigValidator {
             errors.add(new ValidationError("queue.cleanupInterval", 
                 "Cleanup interval cannot be negative"));
         }
+        
+        if (config.getFinishedTaskRetention() == null || config.getFinishedTaskRetention().isNegative()) {
+            errors.add(new ValidationError("queue.finishedTaskRetention", 
+                "Finished task retention is required and cannot be negative"));
+        }
     }
     
     private void validateRetryConfig(TaskExecutionConfig.RetryConfig config, List<ValidationError> errors) {

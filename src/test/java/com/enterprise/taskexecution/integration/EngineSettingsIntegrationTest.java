@@ -237,7 +237,71 @@ class EngineSettingsIntegrationTest {
         }
     }
     
+    // Finished task cleanup
+    
+    @Test
+    void testFinishedTasksAreRemovedAutomatically() throws Exception {
+        start(config(2, 4, 100).queueConfig(queueConfig(Duration.ofMillis(100), Duration.ofMillis(300))));
+        handle(task -> task.getPriority() == 1 ? SUCCESS : TaskResult.failure("Broken", null, false, 1));
+        Task completed = task().priority(1).build();
+        Task failed = task().build();
+        Task cancelled = task().scheduledFor(Instant.now().plusSeconds(60)).build();
+        Task waiting = task().scheduledFor(Instant.now().plusSeconds(60)).build();
+        engine.submit(completed).get(5, TimeUnit.SECONDS);
+        engine.submit(failed).get(5, TimeUnit.SECONDS);
+        engine.schedule(cancelled);
+        engine.schedule(waiting);
+        engine.cancel(cancelled.getId()).get();
+        
+        for (Task task : List.of(completed, failed, cancelled)) {
+            assertTrue(isForgotten(task), "Still known: " + task.getId());
+        }
+        assertEquals(1, engine.getTasksByStatus(TaskStatus.PENDING).get().size());
+        assertTrue(engine.getDeadLetterEntry(failed.getId()).get().isPresent());
+    }
+    
+    @Test
+    void testZeroRetentionOrIntervalKeepsFinishedTasks() throws Exception {
+        for (TaskExecutionConfig.QueueConfig queueConfig : List.of(
+                queueConfig(Duration.ofMillis(20), Duration.ZERO),
+                queueConfig(Duration.ZERO, Duration.ofMillis(20)))) {
+            start(config(2, 4, 100).queueConfig(queueConfig));
+            handle(task -> SUCCESS);
+            Task task = task().build();
+            engine.submit(task).get(5, TimeUnit.SECONDS);
+            
+            sleep(300);
+            
+            assertEquals(TaskStatus.COMPLETED, engine.getTaskStatus(task.getId()).get());
+            engine.stop().get(20, TimeUnit.SECONDS);
+        }
+    }
+    
+    @Test
+    void testNegativeTaskRetentionIsRejected() {
+        TaskExecutionConfig config = config(2, 4, 100)
+            .queueConfig(queueConfig(Duration.ofHours(1), Duration.ofDays(-1))).build();
+        assertThrows(IllegalArgumentException.class, () -> TaskExecutionEngineFactory.create(config));
+    }
+    
     // Helpers
+    
+    private TaskExecutionConfig.QueueConfig queueConfig(Duration cleanupInterval, Duration retention) {
+        return new TaskExecutionConfig.QueueConfig(newFile(), true, 1000, cleanupInterval, retention);
+    }
+    
+    /** Waits up to 5 seconds for the engine to no longer know the task. */
+    private boolean isForgotten(Task task) throws Exception {
+        for (int i = 0; i < 100; i++) {
+            try {
+                engine.getTaskStatus(task.getId()).get();
+            } catch (ExecutionException e) {
+                return true;
+            }
+            sleep(50);
+        }
+        return false;
+    }
     
     private TaskExecutionConfig.Builder config(int coreThreads, int maxThreads, int queueCapacity) {
         return TaskExecutionConfig.builder()
