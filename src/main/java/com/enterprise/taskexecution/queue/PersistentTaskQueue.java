@@ -11,6 +11,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.File;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -26,6 +27,11 @@ public class PersistentTaskQueue {
     
     private static final Logger logger = LoggerFactory.getLogger(PersistentTaskQueue.class);
     
+    // About a million years. Keeps a "forever" such as Long.MAX_VALUE seconds from overflowing
+    private static final Duration MAX_RETENTION = Duration.ofDays(365_000_000L);
+    // Tasks deleted per transaction, so that a large cleanup does not block the queue for long
+    private static final int CLEANUP_BATCH_SIZE = 500;
+    
     private final DB db;
     private final ObjectMapper objectMapper;
     private final ReadWriteLock lock = new ReentrantReadWriteLock();
@@ -35,6 +41,7 @@ public class PersistentTaskQueue {
     private final Map<UUID, String> taskStatuses;
     private final Map<UUID, Long> taskPriorities;
     private final Map<UUID, Long> taskScheduledTimes;
+    private final Map<UUID, Long> taskFinishedTimes;
     
     // In-memory indexes for fast access
     private final Map<TaskStatus, Set<UUID>> statusIndex = new ConcurrentHashMap<>();
@@ -62,6 +69,7 @@ public class PersistentTaskQueue {
         this.taskStatuses = db.hashMap("taskStatuses", Serializer.UUID, Serializer.STRING).createOrOpen();
         this.taskPriorities = db.hashMap("taskPriorities", Serializer.UUID, Serializer.LONG).createOrOpen();
         this.taskScheduledTimes = db.hashMap("taskScheduledTimes", Serializer.UUID, Serializer.LONG).createOrOpen();
+        this.taskFinishedTimes = db.hashMap("taskFinishedTimes", Serializer.UUID, Serializer.LONG).createOrOpen();
         
         // Initialize indexes
         initializeIndexes();
@@ -93,6 +101,14 @@ public class PersistentTaskQueue {
                     priorityQueue.offer(taskId);
                 }
             }
+            
+            // Databases from before finish times were stored: count these tasks as finished now
+            long now = System.currentTimeMillis();
+            for (Map.Entry<UUID, String> entry : taskStatuses.entrySet()) {
+                if (isFinished(TaskStatus.valueOf(entry.getValue())) && !taskFinishedTimes.containsKey(entry.getKey())) {
+                    taskFinishedTimes.put(entry.getKey(), now);
+                }
+            }
             db.commit();
         } finally {
             lock.writeLock().unlock();
@@ -112,12 +128,14 @@ public class PersistentTaskQueue {
             taskStorage.put(taskId, taskJson);
             taskStatuses.put(taskId, TaskStatus.PENDING.name());
             taskPriorities.put(taskId, (long) task.getPriority());
+            taskFinishedTimes.remove(taskId);
             
             if (task.getScheduledFor() != null) {
                 taskScheduledTimes.put(taskId, task.getScheduledFor().toEpochMilli());
             }
             
-            // Update indexes
+            // Update indexes. A task that runs again may still be listed under its last status
+            statusIndex.values().forEach(taskIds -> taskIds.remove(taskId));
             statusIndex.get(TaskStatus.PENDING).add(taskId);
             updateTypeIndex(task);
             
@@ -188,6 +206,11 @@ public class PersistentTaskQueue {
             TaskStatus oldStatus = oldStatusStr != null ? TaskStatus.valueOf(oldStatusStr) : null;
             
             taskStatuses.put(taskId, status.name());
+            if (isFinished(status)) {
+                taskFinishedTimes.put(taskId, System.currentTimeMillis());
+            } else {
+                taskFinishedTimes.remove(taskId);
+            }
             db.commit();
             
             // Only after the commit, so that a failed one leaves the indexes as they were
@@ -371,6 +394,7 @@ public class PersistentTaskQueue {
             taskStatuses.remove(taskId);
             taskPriorities.remove(taskId);
             taskScheduledTimes.remove(taskId);
+            taskFinishedTimes.remove(taskId);
             
             // Update indexes
             statusIndex.get(status).remove(taskId);
@@ -389,6 +413,70 @@ public class PersistentTaskQueue {
         } finally {
             lock.writeLock().unlock();
         }
+    }
+    
+    /**
+     * Delete tasks that completed, failed or were cancelled longer ago than the given time
+     * 
+     * @return the IDs of the deleted tasks
+     */
+    public List<UUID> removeFinishedTasks(Duration retention) {
+        Duration limit = retention.compareTo(MAX_RETENTION) < 0 ? retention : MAX_RETENTION;
+        long cutoff = System.currentTimeMillis() - limit.toMillis();
+        
+        List<UUID> expired;
+        lock.readLock().lock();
+        try {
+            expired = taskFinishedTimes.entrySet().stream()
+                .filter(entry -> entry.getValue() < cutoff)
+                .map(Map.Entry::getKey)
+                .collect(Collectors.toList());
+        } finally {
+            lock.readLock().unlock();
+        }
+        
+        List<UUID> removed = new ArrayList<>();
+        for (int i = 0; i < expired.size(); i += CLEANUP_BATCH_SIZE) {
+            removed.addAll(removeIfFinishedBefore(cutoff,
+                expired.subList(i, Math.min(i + CLEANUP_BATCH_SIZE, expired.size()))));
+        }
+        if (!removed.isEmpty()) {
+            logger.info("Removed {} finished tasks from the queue database", removed.size());
+        }
+        return removed;
+    }
+    
+    private List<UUID> removeIfFinishedBefore(long cutoff, List<UUID> taskIds) {
+        lock.writeLock().lock();
+        try {
+            // Look again, because a task may have been submitted again in the meantime
+            List<UUID> toRemove = taskIds.stream()
+                .filter(taskId -> taskFinishedTimes.getOrDefault(taskId, Long.MAX_VALUE) < cutoff)
+                .collect(Collectors.toList());
+            for (UUID taskId : toRemove) {
+                taskStorage.remove(taskId);
+                taskStatuses.remove(taskId);
+                taskPriorities.remove(taskId);
+                taskScheduledTimes.remove(taskId);
+                taskFinishedTimes.remove(taskId);
+            }
+            db.commit();
+            
+            for (UUID taskId : toRemove) {
+                statusIndex.values().forEach(ids -> ids.remove(taskId));
+                removeFromTypeIndex(taskId);
+            }
+            return toRemove;
+        } catch (RuntimeException e) {
+            db.rollback();
+            throw e;
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+    
+    private static boolean isFinished(TaskStatus status) {
+        return status == TaskStatus.COMPLETED || status == TaskStatus.FAILED || status == TaskStatus.CANCELLED;
     }
     
     /**

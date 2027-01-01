@@ -36,6 +36,7 @@ public class TaskExecutionEngineImpl implements TaskExecutionEngine {
     private final Instant startedAt;
     private final TaskExecutionConfig.RetryConfig retryConfig;
     private final Duration dlqCleanupInterval;
+    private final TaskExecutionConfig.QueueConfig queueConfig;
     private final AtomicBoolean dispatchRequested = new AtomicBoolean(false);
     
     private ScheduledExecutorService scheduler;
@@ -45,23 +46,22 @@ public class TaskExecutionEngineImpl implements TaskExecutionEngine {
     private ScheduledFuture<?> scheduledTaskProcessor;
     
     public TaskExecutionEngineImpl(PersistentTaskQueue queue, AsyncTaskExecutor executor, DeadLetterQueue deadLetterQueue) {
-        this(queue, executor, deadLetterQueue, TaskExecutionConfig.Defaults.defaultRetryConfig(),
-            TaskExecutionConfig.Defaults.defaultDeadLetterQueueConfig().getCleanupInterval());
+        this(queue, executor, deadLetterQueue, TaskExecutionConfig.builder().build());
     }
     
     /**
-     * @param dlqCleanupInterval how often to apply the dead letter queue's retention policy,
-     *                           or null or zero to never apply it automatically
+     * @param config its retry and cleanup settings apply. The other parts of the engine
+     *               are passed in ready to use, so their settings in it do not.
      */
     public TaskExecutionEngineImpl(PersistentTaskQueue queue, AsyncTaskExecutor executor,
-                                   DeadLetterQueue deadLetterQueue, TaskExecutionConfig.RetryConfig retryConfig,
-                                   Duration dlqCleanupInterval) {
+                                   DeadLetterQueue deadLetterQueue, TaskExecutionConfig config) {
         this.queue = queue;
         this.executor = executor;
         this.deadLetterQueue = deadLetterQueue;
         this.startedAt = Instant.now();
-        this.retryConfig = retryConfig;
-        this.dlqCleanupInterval = dlqCleanupInterval;
+        this.retryConfig = config.getRetryConfig();
+        this.dlqCleanupInterval = config.getDlqConfig().getCleanupInterval();
+        this.queueConfig = config.getQueueConfig();
         executor.setThreadFreeListener(this::requestDispatch);
     }
     
@@ -233,11 +233,11 @@ public class TaskExecutionEngineImpl implements TaskExecutionEngine {
             scheduledTaskProcessor = scheduler.scheduleWithFixedDelay(
                 this::processScheduledTasks, 0, 1000, TimeUnit.MILLISECONDS);
             
-            // Start dead letter queue cleanup. The first run is immediate, so that it also
-            // happens in applications that restart more often than the interval
-            if (deadLetterQueue != null && dlqCleanupInterval != null && !dlqCleanupInterval.isZero()) {
-                scheduler.scheduleWithFixedDelay(this::cleanUpDeadLetterQueue,
-                    0, Math.max(1, dlqCleanupInterval.toMillis()), TimeUnit.MILLISECONDS);
+            if (deadLetterQueue != null) {
+                scheduleCleanup(this::cleanUpDeadLetterQueue, dlqCleanupInterval);
+            }
+            if (!queueConfig.getFinishedTaskRetention().isZero()) {
+                scheduleCleanup(this::cleanUpFinishedTasks, queueConfig.getCleanupInterval());
             }
             
             logger.info("TaskExecutionEngine started successfully");
@@ -413,6 +413,24 @@ public class TaskExecutionEngineImpl implements TaskExecutionEngine {
             }
         } catch (Exception e) {
             logger.error("Error processing scheduled tasks", e);
+        }
+    }
+    
+    /**
+     * The first run is immediate, so that it also happens in applications that restart
+     * more often than the interval. No interval, or zero, means no cleanup.
+     */
+    private void scheduleCleanup(Runnable cleanup, Duration interval) {
+        if (interval != null && !interval.isZero()) {
+            scheduler.scheduleWithFixedDelay(cleanup, 0, Math.max(1, interval.toMillis()), TimeUnit.MILLISECONDS);
+        }
+    }
+    
+    private void cleanUpFinishedTasks() {
+        try {
+            queue.removeFinishedTasks(queueConfig.getFinishedTaskRetention()).forEach(finalStatuses::remove);
+        } catch (Exception e) {
+            logger.error("Error cleaning up finished tasks", e);
         }
     }
     

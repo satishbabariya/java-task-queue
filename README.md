@@ -84,7 +84,7 @@ TaskExecutionConfig config = TaskExecutionConfig.builder()
         4, 16, Duration.ofMinutes(1), 1000, Duration.ofSeconds(30)
     ))
     .queueConfig(new TaskExecutionConfig.QueueConfig(
-        "task-queue.db", true, 100000, Duration.ofHours(1)
+        "task-queue.db", true, 100000, Duration.ofHours(1), Duration.ofDays(30)
     ))
     .retryConfig(new TaskExecutionConfig.RetryConfig(
         3, Duration.ofSeconds(5), 2.0, Duration.ofMinutes(5), true
@@ -112,6 +112,13 @@ adds up to 10% on top.
 Failed tasks older than the retention period (30 days above) are deleted from the dead letter queue
 when the engine starts and then once per cleanup interval. To keep them, turn the retention policy
 off or set the interval to `Duration.ZERO`.
+
+Completed, failed and cancelled tasks are deleted from the queue database 30 days after they
+finished, at engine start and then once per queue cleanup interval. The last argument of
+`QueueConfig` sets how long to keep them, and `Duration.ZERO` keeps them forever. A deleted task no
+longer counts in the statistics, and asking for its status fails as for an unknown task. Dead letter
+entries are separate and keep their own retention. The database file reuses the freed space but does
+not shrink.
 
 ### Custom Configuration
 

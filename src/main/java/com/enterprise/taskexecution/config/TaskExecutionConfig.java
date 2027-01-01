@@ -67,9 +67,24 @@ public class TaskExecutionConfig {
         private final boolean enableCompression;
         private final int maxQueueSize;
         private final Duration cleanupInterval;
+        private final Duration finishedTaskRetention;
         
+        /**
+         * Keeps finished tasks for {@link Defaults#FINISHED_TASK_RETENTION}
+         */
         public QueueConfig(String dbPath, boolean enableCompression, int maxQueueSize, 
                           Duration cleanupInterval) {
+            this(dbPath, enableCompression, maxQueueSize, cleanupInterval, Defaults.FINISHED_TASK_RETENTION);
+        }
+        
+        /**
+         * @param cleanupInterval how often to delete old finished tasks, or zero to never do so
+         * @param finishedTaskRetention how long to keep completed, failed and cancelled tasks,
+         *                              or zero to keep them forever
+         */
+        public QueueConfig(String dbPath, boolean enableCompression, int maxQueueSize, 
+                          Duration cleanupInterval, Duration finishedTaskRetention) {
+            this.finishedTaskRetention = finishedTaskRetention;
             this.dbPath = dbPath;
             this.enableCompression = enableCompression;
             this.maxQueueSize = maxQueueSize;
@@ -80,6 +95,7 @@ public class TaskExecutionConfig {
         public boolean isEnableCompression() { return enableCompression; }
         public int getMaxQueueSize() { return maxQueueSize; }
         public Duration getCleanupInterval() { return cleanupInterval; }
+        public Duration getFinishedTaskRetention() { return finishedTaskRetention; }
     }
     
     /**
@@ -221,6 +237,8 @@ public class TaskExecutionConfig {
      * Default configurations
      */
     public static class Defaults {
+        public static final Duration FINISHED_TASK_RETENTION = Duration.ofDays(30);
+        
         public static ExecutorConfig defaultExecutorConfig() {
             return new ExecutorConfig(
                 4, 16, Duration.ofMinutes(1), 1000, Duration.ofSeconds(30)
