@@ -35,15 +35,19 @@ public class TaskExecutionStressTest {
     private final AtomicLong totalExecutionTime = new AtomicLong(0);
     private final AtomicInteger retryCount = new AtomicInteger(0);
 
+    private String queuePath;
+
     @BeforeEach
     void setUp() {
+        queuePath = "/tmp/stress-test-" + UUID.randomUUID() + ".db";
+        
         // Configure engine for stress testing
         TaskExecutionConfig config = TaskExecutionConfig.builder()
             .executorConfig(new TaskExecutionConfig.ExecutorConfig(
                 20, 50, java.time.Duration.ofMillis(30000), 1000, java.time.Duration.ofSeconds(30)
             ))
             .queueConfig(new TaskExecutionConfig.QueueConfig(
-                "/tmp/stress-test-" + UUID.randomUUID() + ".db", true, 10000, java.time.Duration.ofMinutes(5)
+                queuePath, true, 10000, java.time.Duration.ofMinutes(5)
             ))
             .retryConfig(new TaskExecutionConfig.RetryConfig(
                 3, java.time.Duration.ofMillis(100), 2.0, java.time.Duration.ofMillis(1000), true
@@ -102,9 +106,9 @@ public class TaskExecutionStressTest {
                         
                         future.whenComplete((result, throwable) -> {
                             completedTasks.incrementAndGet();
-                            if (throwable != null) {
-                                failedTasks.incrementAndGet();
-                            } else if (!result.isSuccess()) {
+                            // failing-task is meant to fail; only a wrong outcome counts here
+                            boolean shouldSucceed = !"failing-task".equals(task.getType());
+                            if (throwable != null || result.isSuccess() != shouldSucceed) {
                                 failedTasks.incrementAndGet();
                             }
                         });
@@ -166,7 +170,7 @@ public class TaskExecutionStressTest {
         assertTrue(completedTasks.get() >= totalTasks * 0.95, 
             "At least 95% of tasks should complete");
         assertTrue(failedTasks.get() <= totalTasks * 0.1, 
-            "No more than 10% of tasks should fail");
+            "No more than 10% of tasks should end with the wrong outcome");
         assertTrue(finalStats.getQueueSize() == 0, 
             "All tasks should be processed from queue");
         assertTrue(finalStats.getTasksRunning() == 0, 
@@ -308,10 +312,10 @@ public class TaskExecutionStressTest {
         int tasksAfterRestart = 50;
         
         // Submit tasks before restart
-        List<UUID> taskIds = new ArrayList<>();
+        List<Task> tasks = new ArrayList<>();
         for (int i = 0; i < tasksBeforeRestart; i++) {
             Task task = createRandomTask();
-            taskIds.add(task.getId());
+            tasks.add(task);
             engine.submit(task);
         }
         
@@ -319,15 +323,15 @@ public class TaskExecutionStressTest {
         Thread.sleep(2000);
         
         // Stop the engine
-        engine.stop();
+        engine.stop().get(60, TimeUnit.SECONDS);
         
-        // Restart with same configuration
+        // Restart on the same queue database
         TaskExecutionConfig config = TaskExecutionConfig.builder()
             .executorConfig(new TaskExecutionConfig.ExecutorConfig(
                 10, 20, java.time.Duration.ofMinutes(1), 1000, java.time.Duration.ofSeconds(30)
             ))
             .queueConfig(new TaskExecutionConfig.QueueConfig(
-                "/tmp/stress-test-" + UUID.randomUUID() + ".db", true, 1000, java.time.Duration.ofMinutes(5)
+                queuePath, true, 1000, java.time.Duration.ofMinutes(5)
             ))
             .build();
         
@@ -343,39 +347,31 @@ public class TaskExecutionStressTest {
         // Submit more tasks after restart
         for (int i = 0; i < tasksAfterRestart; i++) {
             Task task = createRandomTask();
-            taskIds.add(task.getId());
+            tasks.add(task);
             engine.submit(task);
         }
         
-        // Wait for all tasks to complete
-        Thread.sleep(10000);
-        
-        // Check task statuses
-        int completedCount = 0;
-        int failedCount = 0;
-        
-        for (UUID taskId : taskIds) {
-            try {
-                CompletableFuture<TaskStatus> statusFuture = engine.getTaskStatus(taskId);
-                TaskStatus status = statusFuture.get(5, TimeUnit.SECONDS);
-                if (status == TaskStatus.COMPLETED) {
-                    completedCount++;
-                } else if (status == TaskStatus.FAILED || status == TaskStatus.CANCELLED) {
-                    failedCount++;
+        // Wait for all tasks to reach their expected final status
+        long deadline = System.currentTimeMillis() + 60000;
+        List<Task> unfinished = tasks;
+        while (!unfinished.isEmpty() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(500);
+            List<Task> remaining = new ArrayList<>();
+            for (Task task : unfinished) {
+                TaskStatus expected = "failing-task".equals(task.getType())
+                    ? TaskStatus.FAILED : TaskStatus.COMPLETED;
+                if (engine.getTaskStatus(task.getId()).get(5, TimeUnit.SECONDS) != expected) {
+                    remaining.add(task);
                 }
-            } catch (Exception e) {
-                failedCount++;
             }
+            unfinished = remaining;
         }
         
         System.out.printf("Tasks before restart: %d%n", tasksBeforeRestart);
         System.out.printf("Tasks after restart: %d%n", tasksAfterRestart);
-        System.out.printf("Completed: %d%n", completedCount);
-        System.out.printf("Failed: %d%n", failedCount);
+        System.out.printf("Unfinished: %d%n", unfinished.size());
         
-        // Validate recovery
-        assertTrue(completedCount >= (tasksBeforeRestart + tasksAfterRestart) * 0.8, 
-            "At least 80% of tasks should complete after restart");
+        assertEquals(0, unfinished.size(), "Every task should finish after restart");
     }
 
     private Task createRandomTask() {

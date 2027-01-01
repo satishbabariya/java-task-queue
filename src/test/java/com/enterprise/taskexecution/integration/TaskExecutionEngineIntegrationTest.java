@@ -148,7 +148,7 @@ class TaskExecutionEngineIntegrationTest {
         // Make the failing task actually fail
         Map<String, Object> failingPayload = new HashMap<>();
         failingPayload.put("shouldFail", true);
-        Task task2 = TaskImpl.builder().type("failing-task").payload(failingPayload).build();
+        Task task2 = TaskImpl.builder().type("failing-task").payload(failingPayload).retryDelayMs(100).build();
         
         CompletableFuture<TaskResult> future1 = engine.submit(task1);
         CompletableFuture<TaskResult> future2 = engine.submit(task2);

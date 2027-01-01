@@ -25,6 +25,19 @@ public interface DeadLetterQueue {
     boolean addToDeadLetterQueue(Task task, String failureReason, Instant lastAttemptTime);
     
     /**
+     * Adds a task to the dead letter queue, recording the error that caused the failure.
+     * 
+     * @param task The task to add to DLQ
+     * @param failureReason The reason for the failure
+     * @param lastAttemptTime The time of the last failed attempt
+     * @param error The error behind the failure, or null if there was none
+     * @return true if the task was successfully added to DLQ
+     */
+    default boolean addToDeadLetterQueue(Task task, String failureReason, Instant lastAttemptTime, Throwable error) {
+        return addToDeadLetterQueue(task, failureReason, lastAttemptTime);
+    }
+    
+    /**
      * Retrieves a task from the dead letter queue by ID.
      * 
      * @param taskId The ID of the task to retrieve

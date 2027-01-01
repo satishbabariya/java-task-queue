@@ -228,13 +228,23 @@ public class AsyncTaskExecutor {
     }
     
     /**
+     * Thrown only when this pool refuses work, so it can be told apart from a
+     * RejectedExecutionException that a handler reports about its own work.
+     */
+    static class PoolRejectedException extends RejectedExecutionException {
+        PoolRejectedException(String message) {
+            super(message);
+        }
+    }
+    
+    /**
      * Custom rejected execution handler
      */
     private static class TaskRejectedExecutionHandler implements RejectedExecutionHandler {
         @Override
         public void rejectedExecution(Runnable r, ThreadPoolExecutor executor) {
             logger.error("Task execution rejected - thread pool is full and queue is full");
-            throw new RejectedExecutionException("Task execution rejected - system overloaded");
+            throw new PoolRejectedException("Task execution rejected - system overloaded");
         }
     }
     
